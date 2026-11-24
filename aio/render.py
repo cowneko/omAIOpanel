@@ -13,7 +13,8 @@ from pathlib import Path
 
 from PIL import Image, ImageDraw, ImageEnhance, ImageFont, ImageFilter
 
-from .sensors import format_row, _entry_key
+from .sensors import (format_row, gauge_metrics, gpu_get, split_gpu_key,
+                     widget_gpu, _entry_key)
 from .theme import fc_match_file
 
 
@@ -204,8 +205,49 @@ def _arc_caps(draw, cx, cy, r, start_deg, end_deg, ss, color) -> None:
         draw.ellipse([x - cr, y - cr, x + cr, y + cr], fill=color)
 
 
+def _gauge_label(widget, s) -> str:
+    """Text under the ring: the widget's label, or the GPU's own name.
+
+    An empty label — or the generic word "GPU" left by older layouts — means
+    "auto": draw the monitored card (e.g. `3090`, `4060 Ti`).
+    """
+    sensor = widget.get("sensor", "")
+    label = str(widget.get("label", "") or "").strip()
+    if sensor != "gpu":
+        return label or sensor.upper()
+    if label and label.lower() not in ("gpu", "gpu 0"):
+        return label
+    g = gpu_get(s, widget_gpu(widget))
+    return (g or {}).get("short") or "GPU"
+
+
+def _fit_text(draw, text: str, fbook, px: int, role: str, max_px: float,
+              ss: int, bold: bool = False, floor: float = 0.72):
+    """(text, font) shrunk to fit `max_px` panel px, ellipsized as a last resort.
+
+    Narrow widgets (a gauge squeezed to a third of the panel) have to say just
+    as much as a wide one, so every string the gauge paints gets this
+    treatment: try the requested size, walk it down to `floor` of that size,
+    then cut it with an ellipsis. Both steps are bounded loops.
+    """
+    text = str(text)
+    f = fbook.font(px, role, bold=bold)
+    limit = max_px * ss
+    min_px = max(6.0, px * floor)
+    for _ in range(64):        # bounded: a stuck font size must never spin here
+        if draw.textlength(text, font=f) <= limit or f.size / ss <= min_px:
+            break
+        smaller = fbook.font(max(min_px, f.size / ss - 1), role, bold=bold)
+        if smaller.size >= f.size:     # font refused to shrink: stop
+            break
+        f = smaller
+    return _ellipsize(draw, text, f, limit), f
+
+
 def _gauge(draw, theme, fbook, widget, s, x, y, w, h, ss) -> None:
-    label = widget.get("label", widget.get("sensor", "").upper())
+    sensor = widget.get("sensor", "")
+    gpu_idx = widget_gpu(widget)
+    label = _gauge_label(widget, s)
     color = theme.color(widget.get("color", "accent"))
     fg = fbook.color("data")
     muted = fbook.color("title")
@@ -220,13 +262,19 @@ def _gauge(draw, theme, fbook, widget, s, x, y, w, h, ss) -> None:
 
     subs = []
     for entry in widget.get("sub", []):
-        row = format_row(entry, s) or _sub_value(_entry_key(entry), s)
+        sub_key = _entry_key(entry) or ""        # a {key=None} line draws nothing
+        row = (format_row(entry, s, gpu=gpu_idx)
+               or _sub_value(sub_key, s, gpu_idx))
         if row:
             line_scale = entry.get("scale") if isinstance(entry, dict) else None
             sub_px = fbook.px("data", line_scale)
-            subs.append((row[1], sub_px, sub_px + 6))   # text px, slot (text + leading)
+            # the value text is what must fit the card: shrink it, never spill
+            value, sub_f = _fit_text(draw, row[1], fbook, sub_px, "data", cw, ss)
+            subs.append((value, sub_f, int(sub_f.size / ss) + 6))
 
-    label_f = fbook.font(title_px, "title", bold=True)
+    # long device names shrink (never overflow) before they ellipsize
+    label, label_f = _fit_text(draw, label, fbook, title_px, "title", cw, ss,
+                               bold=True)
     label_slot = int(label_f.size / ss) + 8
     subs_block = sum(slot for _, _, slot in subs)
     gaps = 10 * (2 if subs else 1)
@@ -241,8 +289,7 @@ def _gauge(draw, theme, fbook, widget, s, x, y, w, h, ss) -> None:
     draw.arc([(cx - r) * ss, (cy - r) * ss, (cx + r) * ss, (cy + r) * ss],
              0, 360, fill=track, width=width)
 
-    load = s.get(f"{widget.get('sensor')}_load")
-    temp = s.get(f"{widget.get('sensor')}_temp")
+    load, center, unit = gauge_metrics(s, sensor, gpu_idx)
     frac = (load or 0) / 100.0
     if frac > 0.005:
         start, end = -90, -90 + 360 * frac
@@ -252,38 +299,45 @@ def _gauge(draw, theme, fbook, widget, s, x, y, w, h, ss) -> None:
             _arc_caps(draw, cx, cy, r, start, end, ss, (*color, 255))
 
     # center readout sized to the ring box
-    temp_s = f"{temp:.0f}" if temp else "--"
+    center_s = f"{center:.0f}" if center is not None else "--"
     vsize = ring_box * 0.28 / max(0.5, fbook.scale("data"))
     vf = fbook.font(vsize, "data", bold=True)
-    draw.text((cx * ss, cy * ss), temp_s, font=vf, fill=fg, anchor="mm")
-    if temp_s != "--":
-        half = draw.textlength(temp_s, font=vf) / 2
+    draw.text((cx * ss, cy * ss), center_s, font=vf, fill=fg, anchor="mm")
+    if center_s != "--":
+        half = draw.textlength(center_s, font=vf) / 2
         uf = fbook.font(vsize * 0.42, "title")
         draw.text((cx * ss + half + 3 * ss, cy * ss + vsize * 0.22 * ss),
-                  "°C", font=uf, fill=muted, anchor="lm")
+                  unit, font=uf, fill=muted, anchor="lm")
 
     # label line, then sub lines in their own slots — no overlap possible
     label_cy = Y0 + ring_box + 10 + label_slot / 2
     draw.text((cx * ss, label_cy * ss), label, font=label_f, fill=muted, anchor="mm")
     if subs:
         top = label_cy + label_slot / 2 + 10
-        for i, (value_text, sub_px, slot) in enumerate(subs):
-            cy_i = top + sum(s for _, _, s in subs[:i]) + slot / 2
-            sf = fbook.font(sub_px, "data")
-            draw.text((cx * ss, cy_i * ss), value_text, font=sf, fill=fg, anchor="mm")
+        for i, (value_text, sub_f, slot) in enumerate(subs):
+            cy_i = top + sum(t for _, _, t in subs[:i]) + slot / 2
+            draw.text((cx * ss, cy_i * ss), value_text, font=sub_f, fill=fg,
+                      anchor="mm")
 
 
-def _sub_value(key: str, s: dict):
-    if key == "cpu_freq" and s.get("cpu_freq"):
+def _sub_value(key: str, s: dict, gpu: int | None = 0):
+    """Value text for a gauge sub-line that has no stats-row preset."""
+    base, idx = split_gpu_key(key)
+    if idx is not None:
+        gpu = idx
+    if base == "cpu_freq" and s.get("cpu_freq"):
         return ("", f"{s['cpu_freq']:.2f} GHz")
-    if key == "cpu_load":
+    if base == "cpu_load":
         return ("", f"{s.get('cpu_load', 0):.0f}% load")
-    if key == "gpu_power" and s.get("gpu_power") is not None:
-        return ("", f"{s['gpu_power']:.0f} W")
-    if key == "gpu_vram" and s.get("gpu_vram_total"):
-        return ("", f"{s['gpu_vram_used']/2**30:.1f} GB VRAM")
-    if key == "gpu_fan" and s.get("gpu_fan") is not None:
-        return ("", f"fan {s['gpu_fan']:.0f}%")
+    g = gpu_get(s, gpu) or {}
+    if base == "gpu_load" and g.get("load") is not None:
+        return ("", f"{g['load']:.0f}% load")
+    if base == "gpu_power" and g.get("power") is not None:
+        return ("", f"{g['power']:.0f} W")
+    if base in ("gpu_vram", "vram") and g.get("vram_total"):
+        return ("", f"{g['vram_used'] / 2**30:.1f} GB VRAM")
+    if base == "gpu_fan" and g.get("fan") is not None:
+        return ("", f"fan {g['fan']:.0f}%")
     return None
 
 
@@ -335,12 +389,13 @@ def _stats(draw, theme, fbook, widget, s, x, y, w, h, ss) -> None:
     avail_w = (X1 - X0) * ss
 
     rows, pinned = [], []
+    gpu_idx = widget_gpu(widget)
     for entry in widget.get("rows", []):
         key = _entry_key(entry)
         if key in ("empty", "sep", "---"):
             rows.append(("__sep__", "", fbook.px("data")))   # blank spacer slot
             continue
-        row = format_row(entry, s)
+        row = format_row(entry, s, gpu=gpu_idx)
         if not row:
             continue
         line_scale = entry.get("scale") if isinstance(entry, dict) else None

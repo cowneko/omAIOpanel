@@ -120,7 +120,8 @@ DEFAULT_WIDGET_LAYOUT = [
     {"type": "clock", "x": 40, "y": 40, "w": 460, "h": 140},
     {"type": "gauge", "sensor": "cpu", "x": 40, "y": 220, "w": 220, "h": 310, "label": "CPU",
      "color": "accent", "sub": ["cpu_freq", "cpu_load"]},
-    {"type": "gauge", "sensor": "gpu", "x": 280, "y": 220, "w": 220, "h": 310, "label": "GPU",
+    # no label: the gauge draws the watched card's own name (e.g. "4060 Ti")
+    {"type": "gauge", "sensor": "gpu", "x": 280, "y": 220, "w": 220, "h": 310,
      "color": "magenta", "sub": ["gpu_power", "gpu_vram"]},
     {"type": "stats", "x": 40, "y": 570, "w": 460, "h": 350, "title": "SYSTEM",
      "rows": ["cpu_temp", "gpu_temp", "ram", "net", "disk_root"]},

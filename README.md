@@ -19,7 +19,8 @@ psutil / NVML ──┘
   the panel re-renders automatically.
 - **Live info over the background**: clock + weather, CPU/GPU ring gauges
   (load arc + temperature + sub-metrics), RAM / network / disk / uptime stats
-  card, audio visualizer — all theme-colored glass cards.
+  card, audio visualizer — all theme-colored glass cards. Every installed NVIDIA
+  card is sampled, so one widget per GPU (`4060 Ti`, `3090`, …) works out of the box.
 - **Direct USB** — no TRCC at runtime. Implements the GrandVision bulk-LCD
   protocol directly via `pyusb` (handshake, JPEG frames, 150 ms keepalive so the
   panel never falls back to its boot logo).
@@ -83,6 +84,34 @@ and the widget list. Edit the layout **in the editor** and press **Apply → pan
 Full-panel presets (both orientations in one file) live in
 `~/.config/omAIOpanel/presets/`.
 
+### Multiple GPUs
+
+Every installed NVIDIA card is sampled (NVML enumerates them at startup), and
+each widget picks which one it watches with `gpu = N` — the NVML index, same
+order as `nvidia-smi`:
+
+```toml
+[[widgets]]
+type = "gauge"
+sensor = "gpu"
+gpu = 1          # which installed card; omit for 0
+color = "magenta"
+sub = ["gpu_power", "gpu_vram"]
+
+[[widgets]]
+type = "stats"
+title = "GPUS"
+rows = ["gpu_temp:0", "gpu_power:0", "gpu_temp:1", "gpu_power:1"]
+```
+
+* A **gauge** watches one card (`gpu = N`) — pick it in the editor's `gpu` row.
+* A **stats** card may mix cards: a `gpu_*` row takes the widget's card by
+  default, or its own with a `:N` suffix (`gpu_temp:1`) or a `{key=…, gpu=1}` table.
+* **Labels name themselves**: leave a GPU gauge's `label` empty (or the old
+  `"GPU"`) and it draws the card's short name instead — `4060 Ti`, `3090`.
+  Stats rows label themselves the same way (`3090 PWR`, `4060 TI VRAM`);
+  a custom `label` on a row still wins.
+
 ## Editor
 
 The editor follows a flat "omasettings" look and is synced to the current Omarchy
@@ -96,5 +125,6 @@ fonts, theme sync).
 - Panel identity defaults to `87ad:70db` @ 540×960 portrait (edit `device`,
   `width`, `height` in the config for other panels).
 - GPU stats need an NVIDIA GPU (NVML). AMD/Intel would need another sensor backend.
+  All installed NVIDIA cards are enumerated — see **Multiple GPUs** above.
 - The wire protocol was documented from TRCC (`thermalright-trcc`'s
   `bulk_lcd.py`) — many thanks to that project.

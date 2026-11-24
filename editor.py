@@ -37,12 +37,43 @@ from PIL import Image  # noqa: E402
 from aio.config import CONFIG_PATH, load_config  # noqa: E402
 from aio.gtk_theme import OmarchyTheme as GtkOmarchyTheme  # noqa: E402
 from aio.render import render_background, render_frame  # noqa: E402
-from aio.sensors import DATA_LABELS, SensorHub, format_row, mounted_volumes, volume_label  # noqa: E402
+from aio.sensors import (DATA_LABELS, GPU_KEYS, SensorHub, format_row,  # noqa: E402
+                         gpu_devices, gpu_short_name, mounted_volumes,
+                         split_gpu_key, volume_label, widget_gpu)
 from aio.theme import OmarchyTheme  # noqa: E402
 
 APP_ID = "io.cowneko.OmAIOpanel"
 
 GAUGE_SENSORS = ("cpu", "gpu", "ram")
+
+
+def widget_display_name(w: dict) -> str:
+    """What a widget is called in the list: its title/label, or a smart default.
+
+    A GPU gauge with no label shows the card it watches (`GPU · 3090`), the
+    same name the panel draws.
+    """
+    name = w.get("title") or w.get("label")
+    if name:
+        return str(name)
+    t = w.get("type", "?")
+    if t == "gauge" and w.get("sensor") == "gpu":
+        devs = gpu_devices()
+        try:
+            idx = int(w.get("gpu", 0))
+        except (TypeError, ValueError):
+            idx = 0
+        short = next((d["short"] for d in devs if d["index"] == idx), "")
+        return f"GPU · {short}" if short else "GPU gauge"
+    return t
+
+
+def gpu_choice_labels() -> list[str]:
+    """GPU picker entries — `'0 · 4060 Ti'`; the handler reads the leading index."""
+    devs = gpu_devices()
+    if not devs:
+        return ["0 · no NVIDIA GPU"]
+    return [f"{d['index']} · {d['short']}" for d in devs]
 
 
 # --------------------------------------------------------------------------
@@ -983,6 +1014,16 @@ class WidgetSettingsView(Gtk.Box):
         grid.attach(lab, 0, 3, 1, 1)
         grid.attach(self.dd_sensor, 1, 3, 1, 1)
 
+        # which installed card to watch (`gpu = N`); shown for GPU gauges and
+        # as the default card for a stats card's GPU rows
+        self.lab_gpu = Gtk.Label(label="gpu", halign=Gtk.Align.START)
+        self.dd_gpu = Gtk.DropDown(model=Gtk.StringList.new(gpu_choice_labels()))
+        self.dd_gpu.connect("notify::selected-item", self._on_gpu)
+        self.lab_gpu.set_visible(False)
+        self.dd_gpu.set_visible(False)
+        grid.attach(self.lab_gpu, 0, 4, 1, 1)
+        grid.attach(self.dd_gpu, 1, 4, 1, 1)
+
         self.lines_title = Gtk.Label(label="lines", halign=Gtk.Align.START,
                                      css_classes=["omarchy-muted"])
         self.lines_title.set_tooltip_text(ROW_HINT)
@@ -1035,6 +1076,8 @@ class WidgetSettingsView(Gtk.Box):
                 for e in (self.entry_label, self.entry_color, self.entry_title):
                     e.set_sensitive(False)
                 self.dd_sensor.set_sensitive(False)
+                self.lab_gpu.set_visible(False)
+                self.dd_gpu.set_visible(False)
                 self.btn_add_line.set_sensitive(False)
                 self._clear_lines()
                 self.lines_box.append(Gtk.Label(
@@ -1052,13 +1095,27 @@ class WidgetSettingsView(Gtk.Box):
             is_gauge = t == "gauge"
             self.dd_sensor.set_sensitive(is_gauge)
             self.entry_label.set_sensitive(t in ("gauge", "clock", "stats"))
+            sensor = w.get("sensor", "cpu")
             if is_gauge:
-                sensor = w.get("sensor", "cpu")
                 model = self.dd_sensor.get_model()
                 for i in range(model.get_n_items()):
                     if model.get_string(i) == sensor:
                         self.dd_sensor.set_selected(i)
                         break
+            # GPU picker: a GPU gauge watches ONE card; on a stats card it is
+            # the default card its GPU rows fall back to
+            devs = gpu_devices()
+            show_gpu = (is_gauge and sensor == "gpu") or t == "stats"
+            self.lab_gpu.set_visible(show_gpu)
+            self.dd_gpu.set_visible(show_gpu)
+            if show_gpu:
+                idx = widget_gpu(w)
+                self.dd_gpu.set_selected(min(idx, max(0, len(devs) - 1)))
+                self.entry_label.set_placeholder_text(
+                    "empty = GPU name "
+                    f"({next((d['short'] for d in devs if d['index'] == idx), '')})")
+            else:
+                self.entry_label.set_placeholder_text("")
             if self._lines_for != STORE.selected:
                 self._refresh_lines(w)
                 self._lines_for = STORE.selected
@@ -1230,13 +1287,37 @@ class WidgetSettingsView(Gtk.Box):
         if item is not None:
             STORE.widgets[STORE.selected]["sensor"] = item.get_string()
             STORE.dirty = True
+            GLib.idle_add(self.refresh)     # GPU row appears/hides
             _debounce_render()
+
+    def _on_gpu(self, dd, _pspec) -> None:
+        """Pick which installed card this widget watches (`gpu = N`)."""
+        if self._updating or STORE.selected < 0:
+            return
+        item = dd.get_selected_item()
+        if item is None:
+            return
+        w = STORE.widgets[STORE.selected]
+        m = re.match(r"\s*(\d+)", str(item.get_string()))
+        if not m:
+            return
+        idx = int(m.group(1))
+        if idx:
+            w["gpu"] = idx
+        else:
+            w.pop("gpu", None)          # 0 is the implicit default: keep config clean
+        STORE.dirty = True
+        win = _window_ref[0]
+        if win:
+            win.left_panel.refresh()     # the list row shows the new card name
+        _debounce_render()
 
 
 ROW_HINT = ("row keys: " + ", ".join([
     "cpu_temp", "cpu_load", "gpu_temp", "gpu_power", "gpu_vram", "vram",
     "ram", "net", "net_up", "net_down", "disk_io", "disk_root",
-    "uptime", "load1"]))
+    "uptime", "load1"]) +
+    "  ·  add :N to any gpu_* key to watch card N (gpu_temp:1)")
 
 
 # --------------------------------------------------------------------------
@@ -1246,7 +1327,8 @@ WIDGET_PRESETS = {
     "clock": {"type": "clock", "w": 460, "h": 130},
     "cpu": {"type": "gauge", "sensor": "cpu", "label": "CPU", "color": "accent",
             "sub": ["cpu_freq", "cpu_load"], "w": 220, "h": 300},
-    "gpu": {"type": "gauge", "sensor": "gpu", "label": "GPU", "color": "magenta",
+    # no label on purpose: a GPU gauge draws the card's own name (3090, 4060 Ti)
+    "gpu": {"type": "gauge", "sensor": "gpu", "color": "magenta",
             "sub": ["gpu_power", "gpu_vram", "gpu_fan"], "w": 220, "h": 300},
     "system": {"type": "stats", "title": "SYSTEM", "w": 460, "h": 350,
                "rows": ["cpu_temp", "gpu_temp", "ram", "net", "disk_io", "disk_root"]},
@@ -1274,8 +1356,15 @@ DATA_KEYS = ["cpu_temp", "cpu_load", "cpu_freq", "gpu_temp", "gpu_power",
 
 
 def data_key_choices() -> list[str]:
-    """Preset keys + empty spacer + one entry per mounted volume (disk:/Volumes/X)."""
-    return [*DATA_KEYS, "empty"] + [f"disk:{mp}" for mp in mounted_volumes()]
+    """Preset keys + spacer + per-mount volume + one set per extra GPU card.
+
+    A second card's lines are addressable as `gpu_temp:1` (see split_gpu_key),
+    so a single stats card can show both GPUs side by side.
+    """
+    keys = [*DATA_KEYS, "empty"]
+    for dev in gpu_devices()[1:]:
+        keys += [f"{k}:{dev['index']}" for k in GPU_KEYS if k != "vram"]
+    return keys + [f"disk:{mp}" for mp in mounted_volumes()]
 
 
 def data_key_name(key: str) -> str:
@@ -1284,6 +1373,13 @@ def data_key_name(key: str) -> str:
         return "Empty"
     if key.startswith("disk:"):
         return volume_label(key[5:])
+    base, idx = split_gpu_key(key)
+    if idx is not None:
+        dev = next((d for d in gpu_devices() if d["index"] == idx), None)
+        who = (dev or {}).get("short") or f"GPU {idx}"
+        metric = base[4:] if base.startswith("gpu_") else base
+        metric = "VRAM" if metric == "vram" else metric.title()
+        return f"{who} {metric}"
     return DATA_LABELS.get(key, key)
 
 
@@ -1313,7 +1409,7 @@ def _norm_line(entry, key=None, label=None, scale=None) -> dict:
 class WidgetsPanel(Gtk.Box):
     """Widgets section: template picker, custom presets, the widget list."""
 
-    BUILTINS = (("Clock", "clock"), ("CPU gauge", "cpu"), ("GPU gauge", "gpu"),
+    BUILTINS = (("Clock", "clock"), ("CPU gauge", "cpu"),
                 ("Stats", "system"), ("Media", "media"))
 
     def __init__(self) -> None:
@@ -1360,6 +1456,10 @@ class WidgetsPanel(Gtk.Box):
 
     def _template_items(self):
         items = [(label, "builtin", key) for label, key in self.BUILTINS]
+        # one entry per installed card: the GPU it watches is decided at creation
+        for dev in gpu_devices():
+            items.append((f"GPU gauge · {dev['short']}", "builtin",
+                          f"gpu:{dev['index']}"))
         items.append((None, "sep", None))
         items.append(("Blank Widget", "blank", None))
         for name in sorted(self._customs):
@@ -1401,7 +1501,13 @@ class WidgetsPanel(Gtk.Box):
 
     def _current_template(self) -> dict:
         if self._tpl_kind == "builtin":
-            return copy.deepcopy(WIDGET_PRESETS.get(self._tpl_key, {}))
+            key = self._tpl_key
+            w = copy.deepcopy(WIDGET_PRESETS.get(key.split(":")[0], {}))
+            if ":" in key:        # 'gpu:1' — a GPU gauge born watching card 1
+                idx = int(key.split(":", 1)[1])
+                if idx:           # card 0 is the implicit default: keep it clean
+                    w["gpu"] = idx
+            return w
         if self._tpl_kind == "custom":
             return copy.deepcopy(self._customs.get(self._tpl_key, {}))
         return {"type": "stats", "title": "", "rows": []}   # blank
@@ -1463,7 +1569,7 @@ class WidgetsPanel(Gtk.Box):
         sel = i == STORE.selected
 
         head = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=4)
-        name = w.get("title") or w.get("label") or w.get("type", "?")
+        name = widget_display_name(w)
         lab = Gtk.Label(label=f"{i + 1}·{name}", halign=Gtk.Align.START,
                         hexpand=True)
         lab.set_tooltip_text(w.get("type", "?"))
